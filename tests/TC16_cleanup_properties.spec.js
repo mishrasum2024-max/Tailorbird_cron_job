@@ -833,22 +833,31 @@ const PROTECTED_ADMIN_EMAILS = new Set(
  * @param {import('@playwright/test').Page} page
  * @param {string} matchText
  */
-async function revokePendingUsersMatchingText(page, matchText) {
+async function revokePendingUsersMatchingText(page, matchText, { deadline = Infinity } = {}) {
   const grid = usersGridLocator(page);
   const emptyState = page.getByText('No organization users added yet');
   await grid.or(emptyState).first().waitFor({ state: 'visible', timeout: 30000 });
   if (await emptyState.isVisible().catch(() => false)) return 0;
 
   const matchLower = matchText.toLowerCase();
-  const isTarget = (email, status) =>
+  // Pending invites with the Admin role are skipped: MCP-verified 2026-11-16 on
+  // admin_1783684429271@yopmail.com — "Revoke invitation" -> DELETE /api/organization/users/{id}
+  // -> 400 "Organization admins cannot be revoked", and un-ticking "Organization admin" in
+  // Edit user -> PATCH -> 400 "Cannot update role while membership is pending". No UI path can
+  // remove them (all 307 pending "admin_" invites had role Admin), and attempting each one
+  // (~12s) is what pushed TC270 past its 1h timeout.
+  const isAdminRole = (role) => /^Admin$/i.test(role);
+  const isTarget = (email, status, role) =>
     email.toLowerCase().includes(matchLower) &&
     /^pending$/i.test(status) &&
+    !isAdminRole(role) &&
     !PROTECTED_ADMIN_EMAILS.has(email.toLowerCase());
   const readRow = async (rgrow) => {
     const cells = grid.locator(`[role="gridcell"][data-rgrow="${rgrow}"]`);
     const email = ((await cells.nth(1).textContent().catch(() => '')) || '').trim();
     const status = ((await cells.nth(2).textContent().catch(() => '')) || '').trim();
-    return { email, status };
+    const role = ((await cells.nth(3).textContent().catch(() => '')) || '').trim();
+    return { email, status, role };
   };
 
   let totalRevoked = 0;
@@ -856,9 +865,14 @@ async function revokePendingUsersMatchingText(page, matchText) {
   const failureCounts = new Map();
   const skipEmails = new Set();
   const rejectedEmails = [];
+  const skippedAdminRole = new Set();
   let stagnantScrolls = 0;
 
   for (let guard = 0; guard < maxIterations; guard++) {
+    if (Date.now() >= deadline) {
+      console.log('[cleanup-pending-admin] Time budget reached — stopping (the next run continues).');
+      break;
+    }
     await page.waitForTimeout(guard === 0 ? 3000 : 800);
 
     const currentSearch = await usersSearchInputLocator(page).inputValue().catch(() => null);
@@ -880,8 +894,11 @@ async function revokePendingUsersMatchingText(page, matchText) {
       if (rgrow == null || seenRgrows.has(rgrow)) continue;
       seenRgrows.add(rgrow);
 
-      const { email, status } = await readRow(rgrow);
-      if (!isTarget(email, status) || skipEmails.has(email)) continue;
+      const { email, status, role } = await readRow(rgrow);
+      if (email.toLowerCase().includes(matchLower) && /^pending$/i.test(status) && isAdminRole(role)) {
+        skippedAdminRole.add(email);
+      }
+      if (!isTarget(email, status, role) || skipEmails.has(email)) continue;
       targetRgrow = rgrow;
       targetEmail = email;
       break;
@@ -909,7 +926,7 @@ async function revokePendingUsersMatchingText(page, matchText) {
 
     // Re-check right before acting — the virtualized grid may have re-rendered this index.
     const recheck = await readRow(targetRgrow);
-    if (recheck.email !== targetEmail || !isTarget(recheck.email, recheck.status)) continue;
+    if (recheck.email !== targetEmail || !isTarget(recheck.email, recheck.status, recheck.role)) continue;
 
     const emailRe = new RegExp(targetEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     const { ok, message } = await attemptRevokeRow(
@@ -949,6 +966,9 @@ async function revokePendingUsersMatchingText(page, matchText) {
 
   if (rejectedEmails.length) {
     console.log(`[cleanup-pending-admin] ${rejectedEmails.length} user(s) rejected by the API and skipped: ${rejectedEmails.join(', ')}`);
+  }
+  if (skippedAdminRole.size) {
+    console.log(`[cleanup-pending-admin] ${skippedAdminRole.size} pending invite(s) with the Admin role left in place — the backend refuses to revoke them ("Organization admins cannot be revoked").`);
   }
   return totalRevoked;
 }
@@ -3026,7 +3046,8 @@ test.describe('Organization pending users cleanup', () => {
 
         await test.step('Revoke pending "admin_" invites, leave Active/protected users alone', async () => {
           console.log(`[cleanup-pending-admin] Protected emails: ${[...PROTECTED_ADMIN_EMAILS].join(', ') || '(none)'}`);
-          const revokedCount = await revokePendingUsersMatchingText(page, 'admin_');
+          // Stop starting new revokes at 55 min so the test always finishes inside its 1h timeout.
+          const revokedCount = await revokePendingUsersMatchingText(page, 'admin_', { deadline: Date.now() + 55 * 60 * 1000 });
           if (revokedCount === 0) {
             console.log('[cleanup-pending-admin] No pending "admin_" users found.');
           } else {
@@ -3039,6 +3060,340 @@ test.describe('Organization pending users cleanup', () => {
       }
     } finally {
       await context.close();
+    }
+  });
+});
+
+/**
+ * Projects page: search a keyword (default "Award") and delete only the projects whose name
+ * contains it. MCP-verified 2026-11-16:
+ *  - /projects grid (table "project") has a Search box and a per-row "Delete Project" button;
+ *    rows have no project link, so a row is identified by its exact Name cell.
+ *  - Delete opens "Delete Project … This project and its associated data will be permanently
+ *    removed" -> Delete fires DELETE /api/bird-table/rows {table_name:"project", row_id} -> 200.
+ *    A project that still has a (Draft) job deletes fine too — the job goes with it (#5347).
+ *  - "Award" only appears in the names (Award_Project_<timestamp>), no other field.
+ * Safety: every project DELETE is intercepted and aborted unless its row_id belongs to a project
+ * whose title (per GET /api/bird-table?table_name=project) contains the keyword.
+ * Success = HTTP 200 only; a 400 is retried up to 2 times, then the project is skipped (never
+ * fails the run).
+ */
+async function deleteProjectsByKeyword(page, keyword, deadline) {
+  const TAG = '[cleanup-projects-keyword]';
+  const MAX_RETRIES = 2;
+  const kw = keyword.toLowerCase();
+  const skipped = new Map(); // name -> reason
+  let deleted = 0;
+  let blocked = 0;
+
+  // API: project ids by exact title, limited to titles containing the keyword.
+  let allowed = new Map(); // title -> Set(ids)
+  const refreshAllowed = async () => {
+    const rows = await page.evaluate(async () => {
+      const j = await (await fetch('/api/bird-table?table_name=project')).json();
+      return (j.rows || []).map((r) => ({ id: String(r.id), title: r.title || '' }));
+    });
+    allowed = new Map();
+    for (const r of rows) {
+      if (!r.title.toLowerCase().includes(kw)) continue;
+      if (!allowed.has(r.title)) allowed.set(r.title, new Set());
+      allowed.get(r.title).add(r.id);
+    }
+    return [...allowed.values()].reduce((n, s) => n + s.size, 0);
+  };
+  const allowedIds = () => new Set([...allowed.values()].flatMap((s) => [...s]));
+
+  // Guard: never let a non-keyword project be deleted, whatever row the click lands on.
+  await page.route('**/api/bird-table/rows', async (route) => {
+    const req = route.request();
+    if (req.method() === 'DELETE') {
+      let body = {};
+      try { body = JSON.parse(req.postData() || '{}'); } catch { /* ignore */ }
+      if (body.table_name === 'project' && !allowedIds().has(String(body.row_id))) {
+        blocked += 1;
+        console.warn(`${TAG} BLOCKED delete of project #${body.row_id} — not a "${keyword}" project.`);
+        return route.abort();
+      }
+    }
+    return route.continue();
+  });
+
+  const search = async () => {
+    const box = page.locator('input[placeholder="Search..."]').first();
+    await box.fill(keyword);
+    await page.getByRole('button', { name: 'Search', exact: true }).click().catch(() => page.keyboard.press('Enter'));
+    await page.waitForTimeout(2500);
+  };
+  // Name cell + data-rgrow of every rendered data row (skips the Actions pane).
+  const readRows = () => page.evaluate(() => {
+    const out = [];
+    document.querySelectorAll('[role="treegrid"] [role="row"][data-rgrow]').forEach((r) => {
+      if (r.querySelector('button[aria-label="Delete Project"]')) return;
+      const first = r.querySelector('[role="gridcell"]');
+      const name = (first?.textContent || '').replace(/✕/g, '').trim();
+      if (name) out.push({ idx: r.getAttribute('data-rgrow'), name });
+    });
+    return out;
+  });
+
+  const total = await refreshAllowed();
+  console.log(`${TAG} ${total} project(s) contain "${keyword}" (per API).`);
+  await search();
+
+  let emptyScans = 0;
+  while (Date.now() < deadline) {
+    const rows = (await readRows())
+      .filter((r) => r.name.toLowerCase().includes(kw) && !skipped.has(r.name) && allowed.has(r.name));
+    if (rows.length === 0) {
+      // Grid may have reset after a delete: refresh + re-run the search once, then stop.
+      if (++emptyScans > 1) break;
+      await refreshAllowed();
+      await search();
+      continue;
+    }
+    emptyScans = 0;
+    const target = rows[0];
+    const ids = [...allowed.get(target.name)];
+
+    const attempt = async () => {
+      const btn = page.locator(`[role="treegrid"] [role="row"][data-rgrow="${target.idx}"] button[aria-label="Delete Project"]`).first();
+      await btn.click({ timeout: 10000 });
+      const dialog = page.getByRole('dialog').filter({ hasText: 'Delete Project' }).first();
+      await dialog.waitFor({ state: 'visible', timeout: 10000 });
+      const respPromise = page.waitForResponse(
+        (r) => r.request().method() === 'DELETE' && r.url().includes('/api/bird-table/rows')
+          && ids.some((id) => (r.request().postData() || '').includes(`"row_id":"${id}"`)),
+        { timeout: 60000 },
+      ).catch(() => null);
+      await dialog.getByRole('button', { name: 'Delete', exact: true }).click();
+      const resp = await respPromise;
+      await dialog.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+      return resp ? resp.status() : null;
+    };
+
+    let status = await attempt().catch(() => null);
+    // Retry a 400, and also a missed click (grid re-rendering after the previous delete gives no
+    // DELETE at all — seen once in a headed run; the same project then deleted fine via MCP).
+    for (let retry = 1; retry <= MAX_RETRIES && (status === 400 || status == null); retry++) {
+      console.log(`${TAG} "${target.name}" got ${status == null ? 'no DELETE response' : 'HTTP 400'} — retry ${retry}/${MAX_RETRIES} in 3s.`);
+      await page.keyboard.press('Escape').catch(() => {});
+      await page.waitForTimeout(3000);
+      const again = (await readRows()).find((r) => r.name === target.name);
+      if (!again) break;
+      target.idx = again.idx;
+      status = await attempt().catch(() => null);
+    }
+
+    if (status === 200) {
+      deleted += 1;
+      allowed.delete(target.name);
+      console.log(`${TAG} Deleted project "${target.name}" (#${ids.join('/#')}) (HTTP 200) — total deleted: ${deleted}`);
+      for (let i = 0; i < 20 && (await readRows()).some((r) => r.name === target.name); i++) await page.waitForTimeout(250);
+    } else {
+      skipped.set(target.name, status == null ? 'no DELETE response (or blocked)' : `HTTP ${status}`);
+      console.log(`${TAG} Could not delete "${target.name}" (${skipped.get(target.name)}) — skipping to the next one.`);
+      await page.keyboard.press('Escape').catch(() => {});
+    }
+  }
+
+  await page.unroute('**/api/bird-table/rows').catch(() => {});
+  if (Date.now() >= deadline) console.log(`${TAG} Time budget reached, stopping.`);
+  return { deleted, skipped, blocked };
+}
+
+test.describe('Projects keyword cleanup', () => {
+  test('TC277 @cleanup @project Delete only projects matching the search keyword "Award", verified via API status 200', async ({ browser }) => {
+    const RUNTIME_BUDGET_MS = 60 * 60 * 1000; // 1 hour cap
+    test.setTimeout(RUNTIME_BUDGET_MS);
+    const workBudgetMs = process.env.PROJECT_KEYWORD_CLEANUP_MINUTES
+      ? Number(process.env.PROJECT_KEYWORD_CLEANUP_MINUTES) * 60 * 1000
+      : RUNTIME_BUDGET_MS - 3 * 60 * 1000;
+    const keyword = process.env.PROJECT_CLEANUP_KEYWORD || 'Award';
+
+    const context = await browser.newContext({ storageState: 'sessionState.json' });
+    const page = await context.newPage();
+    try {
+      await test.step('Open Projects (reused session)', async () => {
+        const dashboardUrl = process.env.DASHBOARD_URL || data.dashboardUrl;
+        const origin = /^https?:\/\//.test(dashboardUrl) ? new URL(dashboardUrl).origin : '';
+        await page.goto(`${origin}/projects`, { waitUntil: 'domcontentloaded' });
+        if ((page.url() || '').includes('/login') || /authkit/.test(page.url())) {
+          throw new Error('sessionState.json is not authenticated. Refresh sessionState once, then rerun this test.');
+        }
+        await expect(page.locator('[role="treegrid"] [role="row"][data-rgrow="0"]').first()).toBeVisible({ timeout: 60000 });
+      });
+
+      await test.step(`Search "${keyword}" and delete only matching projects`, async () => {
+        const { deleted, skipped, blocked } = await deleteProjectsByKeyword(page, keyword, Date.now() + workBudgetMs);
+        console.log(`[cleanup-projects-keyword] Summary — deleted: ${deleted}, skipped: ${skipped.size}, blocked by guard: ${blocked}`);
+        if (skipped.size > 0) {
+          test.info().annotations.push({
+            type: 'projects-skipped',
+            description: [...skipped].map(([n, why]) => `${n}: ${why}`).join('; ').slice(0, 8000),
+          });
+        }
+        expect(blocked, 'no non-keyword project may ever be deleted').toBe(0);
+      });
+    } finally {
+      await context.close().catch(() => {});
+    }
+  });
+});
+
+/**
+ * Organization > Roles: delete every role whose name starts with a prefix (default "f1313").
+ * MCP-verified 2026-11-16:
+ *  - Manage Organization -> "Roles" tab: grid with Name/Description/Permissions and per-row
+ *    "Edit role" / "Delete role" buttons. Roles come from GET /api/bird-table?table_name=organization_roles
+ *    (45 of 51 were "f1313role<timestamp>", none system_generated).
+ *  - "Delete role" -> dialog "Delete <name>? This cannot be undone." (briefly "Checking role usage…")
+ *    -> Delete fires DELETE /api/bird-table/rows {table_name:"organization_roles", row_id:<id>} -> 200.
+ * Safety: every organization_roles DELETE is intercepted and aborted unless its row_id belongs to a
+ * role whose name (per the API) starts with the prefix, so no other role can ever be deleted.
+ * Success = HTTP 200 only; a 400 / missed click is retried up to 2 times, then the role is skipped.
+ */
+async function deleteRolesByPrefix(page, prefix, deadline) {
+  const TAG = '[cleanup-roles-prefix]';
+  const MAX_RETRIES = 2;
+  const pfx = prefix.toLowerCase();
+  const skipped = new Map(); // name -> reason
+  let deleted = 0;
+  let blocked = 0;
+
+  let allowed = new Map(); // role name -> id
+  const refreshAllowed = async () => {
+    const rows = await page.evaluate(async () => {
+      const j = await (await fetch('/api/bird-table?table_name=organization_roles')).json();
+      return (j.rows || []).map((r) => ({ id: String(r.id), name: r.name || '', system: !!r.system_generated }));
+    });
+    allowed = new Map(rows.filter((r) => !r.system && r.name.toLowerCase().startsWith(pfx)).map((r) => [r.name, r.id]));
+    return allowed.size;
+  };
+
+  await page.route('**/api/bird-table/rows', async (route) => {
+    const req = route.request();
+    if (req.method() === 'DELETE') {
+      let body = {};
+      try { body = JSON.parse(req.postData() || '{}'); } catch { /* ignore */ }
+      if (body.table_name === 'organization_roles' && ![...allowed.values()].includes(String(body.row_id))) {
+        blocked += 1;
+        console.warn(`${TAG} BLOCKED delete of role #${body.row_id} — not a "${prefix}" role.`);
+        return route.abort();
+      }
+    }
+    return route.continue();
+  });
+
+  const grid = page.locator('[role="treegrid"]').filter({ has: page.locator('[role="columnheader"]').filter({ hasText: 'Permissions' }) }).first();
+  const readRows = () => grid.evaluate((g) => {
+    const out = [];
+    g.querySelectorAll('[role="row"][data-rgrow]').forEach((r) => {
+      if (r.querySelector('button[aria-label="Delete role"]')) return; // Actions pane
+      const name = [...r.querySelectorAll('[role="gridcell"]')].map((c) => c.textContent.trim()).find(Boolean) || '';
+      if (name) out.push({ idx: r.getAttribute('data-rgrow'), name });
+    });
+    return out;
+  }).catch(() => []);
+  const scrollDown = () => grid.evaluate((el) => {
+    const s = el.querySelector('.vertical-inner.scroll-rgRow');
+    if (!s) return false;
+    const before = s.scrollTop;
+    el.querySelectorAll('.vertical-inner.scroll-rgRow').forEach((x) => { x.scrollTop = Math.min(x.scrollTop + x.clientHeight * 0.8, x.scrollHeight); });
+    return s.scrollTop !== before;
+  }).catch(() => false);
+
+  console.log(`${TAG} ${await refreshAllowed()} role(s) start with "${prefix}" (per API).`);
+
+  while (Date.now() < deadline && allowed.size > 0) {
+    const rows = (await readRows()).filter((r) => r.name.toLowerCase().startsWith(pfx) && allowed.has(r.name) && !skipped.has(r.name));
+    if (rows.length === 0) {
+      if (await scrollDown()) { await page.waitForTimeout(500); continue; }
+      break; // bottom reached, nothing left to delete in view
+    }
+    const target = rows[0];
+    const id = allowed.get(target.name);
+
+    const attempt = async () => {
+      await grid.locator(`[role="row"][data-rgrow="${target.idx}"]`).getByRole('button', { name: 'Delete role' }).click({ timeout: 10000 });
+      const dialog = page.locator('[role="dialog"], [role="alertdialog"]').filter({ hasText: target.name }).first();
+      await dialog.waitFor({ state: 'visible', timeout: 10000 });
+      const confirm = dialog.getByRole('button', { name: 'Delete', exact: true });
+      await expect(confirm).toBeEnabled({ timeout: 30000 }); // waits out "Checking role usage…"
+      const respPromise = page.waitForResponse(
+        (r) => r.request().method() === 'DELETE' && r.url().includes('/api/bird-table/rows')
+          && new RegExp(`"row_id":"?${id}"?[,}]`).test(r.request().postData() || ''),
+        { timeout: 60000 },
+      ).catch(() => null);
+      await confirm.click();
+      const resp = await respPromise;
+      await dialog.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+      return resp ? resp.status() : null;
+    };
+
+    let status = await attempt().catch(() => null);
+    for (let retry = 1; retry <= MAX_RETRIES && (status === 400 || status == null); retry++) {
+      console.log(`${TAG} "${target.name}" got ${status == null ? 'no DELETE response' : 'HTTP 400'} — retry ${retry}/${MAX_RETRIES} in 3s.`);
+      await page.keyboard.press('Escape').catch(() => {});
+      await page.waitForTimeout(3000);
+      const again = (await readRows()).find((r) => r.name === target.name);
+      if (!again) break;
+      target.idx = again.idx;
+      status = await attempt().catch(() => null);
+    }
+
+    if (status === 200) {
+      deleted += 1;
+      allowed.delete(target.name);
+      console.log(`${TAG} Deleted role "${target.name}" (#${id}) (HTTP 200) — total deleted: ${deleted}`);
+      for (let i = 0; i < 20 && (await readRows()).some((r) => r.name === target.name); i++) await page.waitForTimeout(250);
+    } else {
+      skipped.set(target.name, status == null ? 'no DELETE response' : `HTTP ${status}`);
+      console.log(`${TAG} Could not delete "${target.name}" (${skipped.get(target.name)}) — skipping to the next one.`);
+      await page.keyboard.press('Escape').catch(() => {});
+    }
+  }
+
+  await page.unroute('**/api/bird-table/rows').catch(() => {});
+  if (Date.now() >= deadline) console.log(`${TAG} Time budget reached, stopping.`);
+  return { deleted, skipped, blocked };
+}
+
+test.describe('Organization roles cleanup', () => {
+  test('TC278 @cleanup @organization Delete roles whose name starts with "f1313", verified via API status 200', async ({ browser }) => {
+    test.setTimeout(30 * 60 * 1000);
+    const prefix = process.env.ROLE_CLEANUP_PREFIX || 'f1313';
+    const workBudgetMs = process.env.ROLE_CLEANUP_MINUTES
+      ? Number(process.env.ROLE_CLEANUP_MINUTES) * 60 * 1000
+      : 27 * 60 * 1000;
+
+    const context = await browser.newContext({ storageState: 'sessionState.json' });
+    const page = await context.newPage();
+    const org = new OrganizationHelper(page);
+    try {
+      await test.step('Open Manage Organization > Roles (reused session)', async () => {
+        await org.gotoOrganizationWorkspace();
+        if ((page.url() || '').includes('/login') || /authkit/.test(page.url())) {
+          throw new Error('sessionState.json is not authenticated. Refresh sessionState once, then rerun this test.');
+        }
+        const rolesTab = page.getByRole('tab', { name: 'Roles' });
+        await rolesTab.waitFor({ state: 'visible', timeout: 60000 });
+        await rolesTab.click();
+        await expect(page.getByRole('columnheader', { name: 'Permissions' }).first()).toBeVisible({ timeout: 60000 });
+      });
+
+      await test.step(`Delete roles starting with "${prefix}"`, async () => {
+        const { deleted, skipped, blocked } = await deleteRolesByPrefix(page, prefix, Date.now() + workBudgetMs);
+        console.log(`[cleanup-roles-prefix] Summary — deleted: ${deleted}, skipped: ${skipped.size}, blocked by guard: ${blocked}`);
+        if (skipped.size > 0) {
+          test.info().annotations.push({
+            type: 'roles-skipped',
+            description: [...skipped].map(([n, why]) => `${n}: ${why}`).join('; ').slice(0, 8000),
+          });
+        }
+        expect(blocked, 'no role outside the prefix may ever be deleted').toBe(0);
+      });
+    } finally {
+      await context.close().catch(() => {});
     }
   });
 });
