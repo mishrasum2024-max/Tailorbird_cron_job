@@ -27,6 +27,9 @@ const SAMPLE_PROPERTY_4 = 'Test Property4_Multiapprover_automation';
 const SAMPLE_PROPERTY_5 = 'Test Property5_Reassigning_Automation';
 const SAMPLE_PROPERTY_6 = 'Test Property 6_Draw reporting';
 const SAMPLE_PROPERTY_7 = 'Test_property7_CM_Fee_Automation';
+// Verified live 2026-11-30: property #16629, job #7232 "Job for automation PMS Reconcile"
+// (project #5742 "PMS_Project_for_Reconcile_Test"). Its jobs are kept by TC261's property match.
+const SAMPLE_PROPERTY_8 = 'Test property8 for Reconcile flow';
 
 
 /**
@@ -1167,6 +1170,7 @@ test.describe('Properties cleanup', () => {
       SAMPLE_PROPERTY_5,
       SAMPLE_PROPERTY_6,
       SAMPLE_PROPERTY_7,
+      SAMPLE_PROPERTY_8,
     ]);
 
     console.log(`[cleanup-jobs] *** ${dryRun ? 'DRY-RUN MODE — nothing will be deleted' : 'LIVE MODE — deletions are real'} ***`);
@@ -1275,9 +1279,9 @@ test.describe('Properties cleanup', () => {
     test.setTimeout(3600000);
 
     const recent = loadRecentPropertyName();
-    const keep = new Set([SAMPLE_PROPERTY_1, SAMPLE_PROPERTY_2, SAMPLE_PROPERTY_3, SAMPLE_PROPERTY_4, SAMPLE_PROPERTY_5, SAMPLE_PROPERTY_6, SAMPLE_PROPERTY_7]);
+    const keep = new Set([SAMPLE_PROPERTY_1, SAMPLE_PROPERTY_2, SAMPLE_PROPERTY_3, SAMPLE_PROPERTY_4, SAMPLE_PROPERTY_5, SAMPLE_PROPERTY_6, SAMPLE_PROPERTY_7, SAMPLE_PROPERTY_8]);
     if (recent) keep.add(recent);
-    const requiredKeep = new Set([SAMPLE_PROPERTY_1, SAMPLE_PROPERTY_2, SAMPLE_PROPERTY_3, SAMPLE_PROPERTY_4, SAMPLE_PROPERTY_5, SAMPLE_PROPERTY_6, SAMPLE_PROPERTY_7]);
+    const requiredKeep = new Set([SAMPLE_PROPERTY_1, SAMPLE_PROPERTY_2, SAMPLE_PROPERTY_3, SAMPLE_PROPERTY_4, SAMPLE_PROPERTY_5, SAMPLE_PROPERTY_6, SAMPLE_PROPERTY_7, SAMPLE_PROPERTY_8]);
 
     const context = await browser.newContext({ storageState: 'sessionState.json' });
     const page = await context.newPage();
@@ -2801,6 +2805,7 @@ test.describe('Approval templates cleanup', () => {
       SAMPLE_PROPERTY_5,
       SAMPLE_PROPERTY_6,
       SAMPLE_PROPERTY_7,
+      SAMPLE_PROPERTY_8,
     ]);
 
     const context = await browser.newContext({ storageState: 'sessionState.json' });
