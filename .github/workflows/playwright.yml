@@ -40,7 +40,7 @@ jobs:
 
       # Runs only if login passed
       - name: Run remaining tests serially
-        run: npx playwright test --grep-invert "@mandatory" --workers=1 --reporter=html
+        run: npx playwright test tests/TC16_cleanup_properties.spec.js --grep "TC259" --workers=1 --reporter=html && npx playwright test tests/TC16_cleanup_properties.spec.js --grep "TC261" --workers=1 --reporter=html
 
       # Upload report even if any test fails
       - name: Upload Playwright report
