@@ -1313,6 +1313,7 @@ test.describe('Properties cleanup', () => {
         await test.step('Delete properties not in keep list', async () => {
           let iterations = 0;
           const maxIterations = 200;
+          const uiFailures = new Map(); // property name -> failed attempts
 
           // Only enforce "must remain" for protected names that actually
           // exist at cleanup start; prevents false failures when the recent
@@ -1344,10 +1345,23 @@ test.describe('Properties cleanup', () => {
               try {
                 await prop.deleteProperty(victim);
               } catch (err) {
-                // Backend refuses properties that still have jobs (HTTP 400); skip and keep going.
-                if (!(err instanceof PropertiesHelper.PropertyDeleteRejectedError)) throw err;
-                console.warn(`[cleanup] Skipping "${victim}": ${err.message}`);
-                rejected.set(victim, err.message);
+                // Any failure on one property — backend refusal (400, still has jobs/projects),
+                // not found, no DELETE fired, or a blocked wrong-row delete — skips just that
+                // property; the loop moves on to the next one instead of failing or hanging.
+                const permanent = err instanceof PropertiesHelper.PropertyDeleteRejectedError;
+                const reason = permanent ? err.message : `not deleted: ${String(err?.message || err).split('\n')[0]}`;
+                // UI-level misses (row not found, slow response) get one more try in the next scan;
+                // a backend refusal (still has jobs/projects) is skipped for the rest of the run.
+                const tries = (uiFailures.get(victim) || 0) + 1;
+                uiFailures.set(victim, tries);
+                if (permanent || tries >= 2) {
+                  console.warn(`[cleanup] Skipping "${victim}": ${reason}`);
+                  rejected.set(victim, reason);
+                } else {
+                  console.warn(`[cleanup] "${victim}" ${reason} — will retry once in the next scan.`);
+                }
+                await page.keyboard.press('Escape').catch(() => {});
+                await page.locator('input[placeholder="Search..."]').first().fill('', { timeout: 10000 }).catch(() => {});
               }
             }
           }
@@ -1357,8 +1371,11 @@ test.describe('Properties cleanup', () => {
 
         if (rejected.size > 0) {
           const summary = [...rejected.keys()].join(', ');
-          console.warn(`[cleanup] ${rejected.size} propert(ies) rejected by backend (likely still have jobs — run TC261 first): ${summary}`);
-          test.info().annotations.push({ type: 'cleanup-skipped', description: `Backend rejected delete: ${summary}` });
+          console.warn(`[cleanup] ${rejected.size} propert(ies) skipped (not found / not deleted / still have jobs or projects): ${summary}`);
+          test.info().annotations.push({
+            type: 'cleanup-skipped',
+            description: [...rejected].map(([n, why]) => `${n}: ${why}`).join('; ').slice(0, 8000),
+          });
         }
 
         await test.step('Verify only kept properties remain', async () => {
@@ -3207,7 +3224,7 @@ async function deleteProjectsByKeyword(page, keyword, deadline) {
 }
 
 test.describe('Projects keyword cleanup', () => {
-  test('TC277 @cleanup @project Delete only projects matching the search keyword "Award", verified via API status 200', async ({ browser }) => {
+  test('TC277 @cleanup @project Delete only projects matching the search keywords "Award" then "Automa_Test", verified via API status 200', async ({ browser }) => {
     const RUNTIME_BUDGET_MS = 60 * 60 * 1000; // 1 hour cap
     test.setTimeout(RUNTIME_BUDGET_MS);
     const workBudgetMs = process.env.PROJECT_KEYWORD_CLEANUP_MINUTES
@@ -3228,8 +3245,11 @@ test.describe('Projects keyword cleanup', () => {
         await expect(page.locator('[role="treegrid"] [role="row"][data-rgrow="0"]').first()).toBeVisible({ timeout: 60000 });
       });
 
+      // One shared time budget for both keyword passes.
+      const deadline = Date.now() + workBudgetMs;
+
       await test.step(`Search "${keyword}" and delete only matching projects`, async () => {
-        const { deleted, skipped, blocked } = await deleteProjectsByKeyword(page, keyword, Date.now() + workBudgetMs);
+        const { deleted, skipped, blocked } = await deleteProjectsByKeyword(page, keyword, deadline);
         console.log(`[cleanup-projects-keyword] Summary — deleted: ${deleted}, skipped: ${skipped.size}, blocked by guard: ${blocked}`);
         if (skipped.size > 0) {
           test.info().annotations.push({
@@ -3238,6 +3258,25 @@ test.describe('Projects keyword cleanup', () => {
           });
         }
         expect(blocked, 'no non-keyword project may ever be deleted').toBe(0);
+      });
+
+      // Second pass, after the "Award" one: "Automa_Test_<date>_<code>" projects left by the e2e
+      // suite. MCP-verified 2026-12-08: 18 such projects (17 on Test Property 1, 1 on
+      // e2e_prop_1780859965873); deleting one with an Approved job (#5066) and one with a locked
+      // Complete/Closed job (#5071) both returned 200 — their jobs are removed with them.
+      const secondKeyword = process.env.PROJECT_CLEANUP_KEYWORD_2 || 'Automa_Test';
+      await test.step(`Then search "${secondKeyword}" and delete only matching projects`, async () => {
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await expect(page.locator('[role="treegrid"] [role="row"][data-rgrow="0"]').first()).toBeVisible({ timeout: 60000 });
+        const { deleted, skipped, blocked } = await deleteProjectsByKeyword(page, secondKeyword, deadline);
+        console.log(`[cleanup-projects-keyword] "${secondKeyword}" summary — deleted: ${deleted}, skipped: ${skipped.size}, blocked by guard: ${blocked}`);
+        if (skipped.size > 0) {
+          test.info().annotations.push({
+            type: 'projects-skipped-2',
+            description: [...skipped].map(([n, why]) => `${n}: ${why}`).join('; ').slice(0, 8000),
+          });
+        }
+        expect(blocked, `no non-"${secondKeyword}" project may ever be deleted`).toBe(0);
       });
     } finally {
       await context.close().catch(() => {});

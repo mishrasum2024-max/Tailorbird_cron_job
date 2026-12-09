@@ -560,13 +560,41 @@ class PropertiesHelper {
     }
     async deleteProperty(name) {
         console.log(`🗑️ Starting delete for property: ${name}`);
+
+        // MCP-verified 2026-12-09: the trash click now deletes IMMEDIATELY — POST
+        // /api/bird-table/pre-delete-check then DELETE /api/bird-table/rows, no confirmation dialog.
+        // The old code waited (with no timeout — there is no playwright.config) for a dialog that
+        // never came, hanging TC259. Since one click deletes, guard by id: look the property up by
+        // exact name and abort any property DELETE whose row_id is not that id.
+        // Lookup through Playwright's request client (shares the browser context's login); an
+        // in-page fetch can fail mid-navigation and must not be mistaken for "not found".
+        const origin = new URL(this.page.url()).origin;
+        let lookupRows = null;
+        for (let attempt = 1; attempt <= 2 && !lookupRows; attempt++) {
+            const res = await this.page.request.get(`${origin}/api/bird-table?table_name=property`, { timeout: 30000 }).catch(() => null);
+            if (res && res.ok()) lookupRows = ((await res.json().catch(() => ({}))).rows) || null;
+        }
+        if (!lookupRows) {
+            throw new Error(`Property lookup API failed — skipping: ${name}`);
+        }
+        const hit = lookupRows.find((r) => (r.name || "").trim() === name);
+        if (!hit) {
+            throw new Error(`Property not found (by exact name) — nothing to delete: ${name}`);
+        }
+        const expectedId = String(hit.id);
+        // The backend refuses (400) a property that still has projects/jobs — skip without clicking.
+        if (Number(hit.project_count) > 0 || Number(hit.job_count) > 0) {
+            throw new PropertyDeleteRejectedError(name, 400,
+                `has ${hit.project_count} project(s) / ${hit.job_count} job(s) — backend refuses delete`);
+        }
+
         let rowIndex = null;
         for (let attempt = 1; attempt <= 3; attempt++) {
             // Keep grid focused on the target row; virtualization can detach rows between interactions.
             const searchInput = this.page.locator(propertyLocators.searchInput).first();
             if (await searchInput.isVisible().catch(() => false)) {
-                await searchInput.click();
-                await searchInput.fill(name);
+                await searchInput.click({ timeout: 10000 });
+                await searchInput.fill(name, { timeout: 10000 });
                 await this.page.waitForTimeout(600);
             }
             // Clicking the pinned Actions trash scrolls the grid right; revogrid then virtualizes the
@@ -574,10 +602,15 @@ class PropertiesHelper {
             await this.page.locator('revogr-viewport-scroll').evaluateAll((els) => els.forEach((e) => { e.scrollLeft = 0; })).catch(() => { });
             await this.page.waitForTimeout(400);
 
-            const cell = this.page.locator(propertyLocators.propertyNameCell(name)).first();
-            const row = cell.locator(propertyLocators.rowFromCell).first();
-            await row.waitFor({ state: "visible", timeout: 5000 }).catch(() => { });
-            rowIndex = await row.getAttribute("data-rgrow").catch(() => null);
+            // Exact-name match (the old has-text match was a substring match). Cell text carries a
+            // hidden "✕" clear glyph ("CMFee_Prop_…✕", MCP-verified 2026-12-09), so strip it first.
+            await this.page.locator('[role="treegrid"] [role="row"][data-rgrow]').first()
+                .waitFor({ state: "visible", timeout: 5000 }).catch(() => { });
+            rowIndex = await this.page.evaluate((n) => {
+                const cell = [...document.querySelectorAll('[role="treegrid"] [role="gridcell"]')]
+                    .find((c) => (c.textContent || "").replace(/✕/g, "").trim() === n);
+                return cell ? cell.closest('[role="row"]')?.getAttribute("data-rgrow") || null : null;
+            }, name).catch(() => null);
             if (rowIndex) break;
             console.log(`⚠️ Could not resolve row index for "${name}" (attempt ${attempt}/3).`);
             await this.page.waitForTimeout(700);
@@ -585,48 +618,96 @@ class PropertiesHelper {
         if (!rowIndex) {
             throw new Error(`Unable to resolve row index for property: ${name}`);
         }
-        console.log(`📌 Row index (data-rgrow): ${rowIndex}`);
+        console.log(`📌 Row index (data-rgrow): ${rowIndex} (property #${expectedId})`);
 
-        await this.page.locator(propertyLocators.rowDeleteIcon(rowIndex)).first().waitFor({ state: "visible", timeout: 15000 });
-        await this.page.locator(propertyLocators.rowDeleteIcon(rowIndex)).first().click();
+        let blockedId = null;
+        const guard = async (route) => {
+            const req = route.request();
+            if (req.method() === "DELETE") {
+                let body = {};
+                try { body = JSON.parse(req.postData() || "{}"); } catch { /* ignore */ }
+                if (body.table_name === "property" && String(body.row_id) !== expectedId) {
+                    blockedId = String(body.row_id);
+                    console.warn(`⛔ BLOCKED delete of property #${blockedId} — expected #${expectedId} (${name}).`);
+                    return route.abort();
+                }
+            }
+            return route.continue();
+        };
+        await this.page.route("**/api/bird-table/rows", guard);
 
-        // "Delete Property" Mantine modal → DELETE /api/bird-table/rows {table_name:"property", row_id}.
-        const deleteStepOne = this.page.locator(propertyLocators.deleteButtonInPopover).first();
-        await deleteStepOne.waitFor({ state: "visible" });
-        const deleteResponse = this.page.waitForResponse(
-            (r) => r.url().includes("/api/bird-table/rows") && r.request().method() === "DELETE",
-            { timeout: 30000 }
-        );
-        await deleteStepOne.click();
+        let resp = null;
+        try {
+            const deleteResponse = this.page.waitForResponse(
+                (r) => r.url().includes("/api/bird-table/rows") && r.request().method() === "DELETE"
+                    && (r.request().postData() || "").includes(`"row_id":"${expectedId}"`),
+                { timeout: 30000 }
+            ).catch(() => null);
 
-        // Some builds show a second confirmation action (Delete/Remove).
-        const deleteStepTwo = this.page.locator(propertyLocators.deleteConfirmBtn).first();
-        if (await deleteStepTwo.isVisible({ timeout: 1000 }).catch(() => false)) {
-            await deleteStepTwo.click();
+            const trash = this.page.locator(propertyLocators.rowDeleteIcon(rowIndex)).first();
+            await trash.waitFor({ state: "visible", timeout: 15000 });
+            await trash.click({ timeout: 10000 });
+
+            // Older builds open a "Delete Property" modal (and sometimes a second confirm); the
+            // current build deletes straight away. Handle both, never waiting without a timeout.
+            const deleteStepOne = this.page.locator(propertyLocators.deleteButtonInPopover).first();
+            const first = await Promise.race([
+                deleteResponse.then((r) => (r ? "response" : "none")),
+                deleteStepOne.waitFor({ state: "visible", timeout: 10000 }).then(() => "dialog").catch(() => "no-dialog"),
+            ]);
+            if (first === "dialog") {
+                await deleteStepOne.click({ timeout: 10000 });
+                const deleteStepTwo = this.page.locator(propertyLocators.deleteConfirmBtn).first();
+                if (await deleteStepTwo.waitFor({ state: "visible", timeout: 1500 }).then(() => true).catch(() => false)) {
+                    await deleteStepTwo.click({ timeout: 10000 });
+                }
+            }
+            resp = await deleteResponse;
+        } finally {
+            await this.page.unroute("**/api/bird-table/rows", guard).catch(() => { });
+            await this.page.keyboard.press("Escape").catch(() => { });
         }
 
-        // Backend rejects (400 "Unable to save the changes...") properties that still have jobs,
-        // even though the modal says associated data is deleted (MCP-verified 2026-11-03).
-        const resp = await deleteResponse;
+        if (blockedId) {
+            throw new Error(`Delete blocked: click targeted property #${blockedId}, not #${expectedId} (${name})`);
+        }
+        if (!resp) {
+            // The DELETE can go through but answer slowly (TC372_DrawReportProp_1796733289858 was gone
+            // although no response arrived within 30s, verified 2026-12-09) — ask the API before failing.
+            const check = await this.page.request.get(`${origin}/api/bird-table?table_name=property`, { timeout: 30000 }).catch(() => null);
+            const stillThere = check && check.ok()
+                ? (((await check.json().catch(() => ({}))).rows) || []).some((r) => String(r.id) === expectedId)
+                : true;
+            if (stillThere) {
+                throw new Error(`No DELETE response for property #${expectedId} within 30s and it still exists: ${name}`);
+            }
+            console.log(`✅ Property #${expectedId} no longer exists (DELETE response was slow) — counted as deleted.`);
+            console.log(`🎉 Property: ${name} is Deleted.`);
+            return;
+        }
+        // Backend rejects (400 "Unable to save the changes...") properties that still have jobs/projects.
         if (!resp.ok()) {
-            const body = await resp.text().catch(() => "");
+            const body = await Promise.race([resp.text().catch(() => ""), new Promise((r) => setTimeout(() => r(""), 2000))]);
             throw new PropertyDeleteRejectedError(name, resp.status(), body);
         }
+        console.log(`✅ DELETE property #${expectedId} -> HTTP ${resp.status()}`);
         await this.page.waitForTimeout(1500);
 
         const searchInput = this.page.locator(propertyLocators.searchInput).first();
         if (await searchInput.isVisible().catch(() => false)) {
-            await searchInput.click();
-            await searchInput.fill(name);
+            await searchInput.click({ timeout: 10000 }).catch(() => { });
+            await searchInput.fill(name, { timeout: 10000 }).catch(() => { });
             await this.page.waitForTimeout(500);
         }
 
-        // REVOGRID FIX: Use [role="gridcell"] semantic selector
-        await expect(
-            this.page.locator(`[role="treegrid"] [role="row"]:has([role="gridcell"]:text-is("${name}"))`).first()
-        ).not.toBeVisible({ timeout: 2000 });
+        // The DELETE status above is the source of truth; the grid re-check is informational only,
+        // so a slow grid refresh can't turn a real deletion into a failure.
+        const stillShown = await this.page
+            .locator(`[role="treegrid"] [role="row"]:has([role="gridcell"]:text-is("${name}"))`).first()
+            .isVisible().catch(() => false);
+        if (stillShown) console.log(`ℹ️ Grid still shows "${name}" (refresh lag) — API already returned 200.`);
         if (await searchInput.isVisible().catch(() => false)) {
-            await searchInput.fill('');
+            await searchInput.fill('', { timeout: 10000 }).catch(() => { });
             await this.page.waitForTimeout(300);
         }
         console.log(`🎉 Property: ${name} is Deleted.`);
