@@ -582,10 +582,12 @@ class PropertiesHelper {
             throw new Error(`Property not found (by exact name) — nothing to delete: ${name}`);
         }
         const expectedId = String(hit.id);
-        // The backend refuses (400) a property that still has projects/jobs — skip without clicking.
-        if (Number(hit.project_count) > 0 || Number(hit.job_count) > 0) {
+        // MCP-verified 2026-12-09: the backend still refuses (400 "Unable to save the changes...") a
+        // property that has jobs, even after "Proceed Anyway" (#17158) — TC261 must clean jobs first.
+        // A property with only projects and no jobs now deletes fine (#17156 -> 200), so only jobs block.
+        if (Number(hit.job_count) > 0) {
             throw new PropertyDeleteRejectedError(name, 400,
-                `has ${hit.project_count} project(s) / ${hit.job_count} job(s) — backend refuses delete`);
+                `has ${hit.job_count} job(s) (and ${hit.project_count} project(s)) — backend refuses delete until its jobs are removed`);
         }
 
         let rowIndex = null;
@@ -637,32 +639,57 @@ class PropertiesHelper {
         await this.page.route("**/api/bird-table/rows", guard);
 
         let resp = null;
+        let blockedByErrors = null;
         try {
+            let deleteResp = null;
             const deleteResponse = this.page.waitForResponse(
                 (r) => r.url().includes("/api/bird-table/rows") && r.request().method() === "DELETE"
                     && (r.request().postData() || "").includes(`"row_id":"${expectedId}"`),
                 { timeout: 30000 }
-            ).catch(() => null);
+            ).then((r) => { deleteResp = r; return r; }).catch(() => null);
 
             const trash = this.page.locator(propertyLocators.rowDeleteIcon(rowIndex)).first();
             await trash.waitFor({ state: "visible", timeout: 15000 });
             await trash.click({ timeout: 10000 });
 
-            // Older builds open a "Delete Property" modal (and sometimes a second confirm); the
-            // current build deletes straight away. Handle both, never waiting without a timeout.
+            // MCP-verified 2026-12-09: the trash click fires POST /api/bird-table/pre-delete-check, then
+            //  - no warnings: DELETE goes out at once, no dialog (#17214, #17156);
+            //  - warnings: a "Complete the following before deleting" modal opens and "Proceed Anyway"
+            //    fires the DELETE (#17158).
+            // Older builds opened a "Delete Property" modal (and sometimes a second confirm) instead.
+            // The popup comes for some properties and not others, so poll for whichever happens first.
+            const warnModal = this.page.getByRole("dialog").filter({ hasText: "Complete the following before deleting" }).first();
+            const proceedBtn = warnModal.getByRole("button", { name: "Proceed Anyway" });
             const deleteStepOne = this.page.locator(propertyLocators.deleteButtonInPopover).first();
-            const first = await Promise.race([
-                deleteResponse.then((r) => (r ? "response" : "none")),
-                deleteStepOne.waitFor({ state: "visible", timeout: 10000 }).then(() => "dialog").catch(() => "no-dialog"),
-            ]);
-            if (first === "dialog") {
-                await deleteStepOne.click({ timeout: 10000 });
-                const deleteStepTwo = this.page.locator(propertyLocators.deleteConfirmBtn).first();
-                if (await deleteStepTwo.waitFor({ state: "visible", timeout: 1500 }).then(() => true).catch(() => false)) {
-                    await deleteStepTwo.click({ timeout: 10000 });
+            let outcome = null;
+            const pollUntil = Date.now() + 15000;
+            while (!deleteResp && !outcome && Date.now() < pollUntil) {
+                if (await proceedBtn.isVisible().catch(() => false)) outcome = "proceed";
+                else if (await deleteStepOne.isVisible().catch(() => false)) outcome = "dialog";
+                else if (await warnModal.isVisible().catch(() => false)) {
+                    // Modal without "Proceed Anyway" = blocking errors; give the button a moment to render first.
+                    await this.page.waitForTimeout(500);
+                    if (!(await proceedBtn.isVisible().catch(() => false))) outcome = "blocked";
+                } else {
+                    await this.page.waitForTimeout(250);
                 }
             }
-            resp = await deleteResponse;
+
+            if (outcome === "blocked") {
+                blockedByErrors = (await warnModal.innerText().catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 300);
+                await warnModal.getByRole("button", { name: "Cancel" }).click({ timeout: 5000 }).catch(() => { });
+            } else {
+                if (outcome === "proceed") {
+                    await proceedBtn.click({ timeout: 10000 });
+                } else if (outcome === "dialog") {
+                    await deleteStepOne.click({ timeout: 10000 });
+                    const deleteStepTwo = this.page.locator(propertyLocators.deleteConfirmBtn).first();
+                    if (await deleteStepTwo.waitFor({ state: "visible", timeout: 1500 }).then(() => true).catch(() => false)) {
+                        await deleteStepTwo.click({ timeout: 10000 });
+                    }
+                }
+                resp = await deleteResponse;
+            }
         } finally {
             await this.page.unroute("**/api/bird-table/rows", guard).catch(() => { });
             await this.page.keyboard.press("Escape").catch(() => { });
@@ -670,6 +697,10 @@ class PropertiesHelper {
 
         if (blockedId) {
             throw new Error(`Delete blocked: click targeted property #${blockedId}, not #${expectedId} (${name})`);
+        }
+        if (blockedByErrors !== null) {
+            // Pre-delete check showed errors with no "Proceed Anyway" — nothing more the UI can do.
+            throw new PropertyDeleteRejectedError(name, 400, `pre-delete check blocked: ${blockedByErrors}`);
         }
         if (!resp) {
             // The DELETE can go through but answer slowly (TC372_DrawReportProp_1796733289858 was gone

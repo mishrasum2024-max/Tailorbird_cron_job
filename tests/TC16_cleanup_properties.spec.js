@@ -189,8 +189,10 @@ async function collectVisibleJobTitles(page) {
  * @param {string} [project] Project cell value from the export. Titles are not unique
  *   (e.g. "Construction Management Fee Job" exists on protected Test Property 6 too),
  *   so when given, the row must also contain this project value.
+ * @param {string} [jobId] "ID" column from the export. When given, any job DELETE whose
+ *   row_id is not this id is aborted, so a wrong-row click can never remove a protected job.
  */
-async function deleteJobByTitle(page, jobTitle, project) {
+async function deleteJobByTitle(page, jobTitle, project, jobId) {
   const searchInput = page.locator('input[placeholder="Search..."]:not([disabled])').first();
   await searchInput.waitFor({ state: 'visible', timeout: 30000 });
   await searchInput.fill(jobTitle);
@@ -237,32 +239,99 @@ async function deleteJobByTitle(page, jobTitle, project) {
     return false;
   }
 
-  await deleteBtn.click();
-  await page.waitForTimeout(500);
+  // Id guard: abort any job DELETE that is not for the exact job chosen from the export.
+  let blockedId = null;
+  const guard = async (route) => {
+    const req = route.request();
+    if (jobId && req.method() === 'DELETE') {
+      let body = {};
+      try { body = JSON.parse(req.postData() || '{}'); } catch { /* ignore */ }
+      if (body.table_name === 'job' && String(body.row_id) !== String(jobId)) {
+        blockedId = String(body.row_id);
+        console.warn(`[cleanup-jobs] BLOCKED delete of job #${blockedId} — expected #${jobId} ("${jobTitle}").`);
+        return route.abort();
+      }
+    }
+    return route.continue();
+  };
+  await page.route('**/api/bird-table/rows', guard);
 
-  const confirmBtn = page.locator([
-    '.mantine-Popover-dropdown button:has-text("Delete")',
-    '[role="alertdialog"] button:has-text("Delete")',
-    '[role="dialog"] button:has-text("Delete")',
-  ].join(', ')).first();
-  await confirmBtn.waitFor({ state: 'visible', timeout: 10000 });
-  // Confirm fires DELETE /api/bird-table/rows {table_name:"job", row_id} (MCP-verified 2026-11-03);
-  // wait on it instead of a fixed 10s+5s sleep so 80+ jobs fit in the budget.
-  const deleteResponse = page.waitForResponse(
-    (r) => r.url().includes('/api/bird-table/rows') && r.request().method() === 'DELETE',
-    { timeout: 30000 }
-  );
-  await confirmBtn.click();
-  const resp = await deleteResponse;
-  if (!resp.ok()) {
-    console.log(`[cleanup-jobs] Backend rejected delete for "${jobTitle}" (HTTP ${resp.status()}): ${await resp.text().catch(() => '')}`);
+  let resp = null;
+  try {
+    // DELETE /api/bird-table/rows {table_name:"job", row_id} — wait on it instead of a fixed sleep.
+    let deleteResp = null;
+    const deleteResponse = page.waitForResponse(
+      (r) => r.url().includes('/api/bird-table/rows') && r.request().method() === 'DELETE',
+      { timeout: 30000 }
+    ).then((r) => { deleteResp = r; return r; }).catch(() => null);
+
+    await deleteBtn.click();
+
+    // MCP-verified 2026-12-09: the trash click fires POST /api/bird-table/pre-delete-check, then
+    //  - no warnings (e.g. Draft job #7512): DELETE goes out at once, no dialog;
+    //  - warnings (approved contracts / approved invoices, e.g. job #7467): a "Complete the following
+    //    before deleting" modal opens, and "Proceed Anyway" fires the DELETE (no second confirm).
+    // Older builds showed a "Delete" confirm instead. The popup comes for some jobs and not others,
+    // so poll for whichever happens first.
+    const warnModal = page.getByRole('dialog').filter({ hasText: 'Complete the following before deleting' }).first();
+    const proceedBtn = warnModal.getByRole('button', { name: 'Proceed Anyway' });
+    const legacyConfirmBtn = page.locator([
+      '.mantine-Popover-dropdown button:has-text("Delete")',
+      '[role="alertdialog"] button:has-text("Delete")',
+      '[role="dialog"] button:has-text("Delete")',
+    ].join(', ')).first();
+
+    let outcome = null;
+    const pollUntil = Date.now() + 15000;
+    while (!deleteResp && !outcome && Date.now() < pollUntil) {
+      if (await proceedBtn.isVisible().catch(() => false)) outcome = 'proceed';
+      else if (await legacyConfirmBtn.isVisible().catch(() => false)) outcome = 'legacy';
+      else if (await warnModal.isVisible().catch(() => false)) {
+        // Modal without "Proceed Anyway" = blocking errors; give the button a moment to render first.
+        await page.waitForTimeout(500);
+        if (!(await proceedBtn.isVisible().catch(() => false))) outcome = 'blocked';
+      } else {
+        await page.waitForTimeout(250);
+      }
+    }
+
+    if (outcome === 'blocked') {
+      const why = (await warnModal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+      console.log(`[cleanup-jobs] "${jobTitle}" cannot be deleted (no "Proceed Anyway"): ${why.slice(0, 300)}`);
+      await warnModal.getByRole('button', { name: 'Cancel' }).click({ timeout: 5000 }).catch(() => { });
+    } else {
+      if (outcome === 'proceed') await proceedBtn.click({ timeout: 10000 });
+      if (outcome === 'legacy') await legacyConfirmBtn.click({ timeout: 10000 });
+      resp = await deleteResponse;
+    }
+  } finally {
+    await page.unroute('**/api/bird-table/rows', guard).catch(() => { });
+    await page.keyboard.press('Escape').catch(() => { });
+  }
+
+  let ok = false;
+  if (blockedId) {
+    console.log(`[cleanup-jobs] Delete for "${jobTitle}" aborted by the id guard (clicked #${blockedId}, expected #${jobId}).`);
+  } else if (resp) {
+    ok = resp.ok();
+    if (!ok) {
+      const body = await Promise.race([resp.text().catch(() => ''), new Promise((r) => setTimeout(() => r(''), 2000))]);
+      console.log(`[cleanup-jobs] Backend rejected delete for "${jobTitle}" (HTTP ${resp.status()}): ${body}`);
+    }
+  } else if (jobId) {
+    // No DELETE response seen within 30s — ask the API whether the job is actually gone.
+    const origin = new URL(page.url()).origin;
+    const check = await page.request.get(`${origin}/api/bird-table?table_name=job&row_id=${jobId}`, { timeout: 30000 }).catch(() => null);
+    const stillThere = check && check.ok() ? (((await check.json().catch(() => ({}))).rows) || []).length > 0 : true;
+    ok = !stillThere;
+    console.log(`[cleanup-jobs] No DELETE response for "${jobTitle}" (#${jobId}) — ${ok ? 'it no longer exists, counted as deleted' : 'it still exists'}.`);
   }
 
   await page.locator('input[placeholder="Search..."]:not([disabled])').first()
     .waitFor({ state: 'visible', timeout: 20000 }).catch(() => { });
   await searchInput.fill('');
   await page.waitForTimeout(1000);
-  return resp.ok();
+  return ok;
 }
 
 /**
@@ -302,7 +371,14 @@ async function collectAllPropertyNamesFromGrid(page) {
   await grid.waitFor({ state: 'visible', timeout: 60000 });
   const all = new Set();
 
-  await grid.evaluate((el) => {
+  // MCP-verified 2026-12-10: the treegrid element itself does not scroll (scrollHeight == clientHeight),
+  // so scrolling it left the scan stuck on the ~13 rows in view — TC259 then deleted only whatever
+  // reached the top and reported "No extra properties" with 115 still present (aria-rowcount=124).
+  // Rows are scrolled by revogrid's vertical virtual scrollbar; stepping it collected all 124 names.
+  const virtualScroller = grid.locator('revogr-scroll-virtual.vertical').first();
+  const scroller = (await virtualScroller.count()) > 0 ? virtualScroller : grid;
+
+  await scroller.evaluate((el) => {
     el.scrollTop = 0;
   });
   await page.waitForTimeout(400);
@@ -310,7 +386,7 @@ async function collectAllPropertyNamesFromGrid(page) {
   let stagnant = 0;
   let prevSize = 0;
 
-  for (let step = 0; step < 60; step++) {
+  for (let step = 0; step < 300; step++) {
     const batch = await collectVisiblePropertyNames(page);
     batch.forEach((n) => all.add(n));
 
@@ -318,14 +394,14 @@ async function collectAllPropertyNamesFromGrid(page) {
     else stagnant = 0;
     prevSize = all.size;
 
-    const atBottom = await grid.evaluate((el) => {
+    const atBottom = await scroller.evaluate((el) => {
       const scrollable = el;
       return scrollable.scrollTop + scrollable.clientHeight >= scrollable.scrollHeight - 8;
     });
 
     if (atBottom && stagnant >= 2) break;
 
-    await grid.evaluate((el) => {
+    await scroller.evaluate((el) => {
       el.scrollTop = Math.min(el.scrollTop + Math.max(200, el.clientHeight * 0.75), el.scrollHeight);
     });
     await page.waitForTimeout(280);
@@ -333,6 +409,8 @@ async function collectAllPropertyNamesFromGrid(page) {
     if (stagnant >= 8 && step > 10) break;
   }
 
+  // Leave the grid at the top so the per-property search/delete starts from a known state.
+  await scroller.evaluate((el) => { el.scrollTop = 0; }).catch(() => { });
   return [...all];
 }
 
@@ -1237,7 +1315,7 @@ test.describe('Properties cleanup', () => {
             }
 
             console.log(`[cleanup-jobs] ${dryRun ? 'DRY-RUN: would delete' : 'WILL DELETE'}: "${title}" (property: "${property || 'unknown'}")`);
-            if (!dryRun) toDelete.push({ title, project: (job['Project'] || '').trim() });
+            if (!dryRun) toDelete.push({ title, project: (job['Project'] || '').trim(), id: (job['ID'] || '').trim() });
           }
 
           if (dryRun) {
@@ -1251,9 +1329,9 @@ test.describe('Properties cleanup', () => {
         if (!dryRun && toDelete.length > 0) {
           await test.step(`Delete ${toDelete.length} job(s)`, async () => {
             let deleted = 0;
-            for (const { title, project } of toDelete) {
-              console.log(`[cleanup-jobs] Deleting "${title}" (project ${project || '—'}) (${deleted + 1}/${toDelete.length})`);
-              const success = await deleteJobByTitle(page, title, project);
+            for (const { title, project, id } of toDelete) {
+              console.log(`[cleanup-jobs] Deleting "${title}" #${id || '?'} (project ${project || '—'}) (${deleted + 1}/${toDelete.length})`);
+              const success = await deleteJobByTitle(page, title, project, id);
               if (success) deleted++;
               else console.log(`[cleanup-jobs] SKIP — "${title}" not found or already deleted.`);
             }
@@ -1655,11 +1733,17 @@ async function deleteInvoicesTopToBottomViaApi(page, maxRuntimeMs) {
  */
 async function fetchInvoiceList(page, jobId) {
   return page.evaluate(async (jobId) => {
-    const res = await fetch('/api/bird-table?table_name=invoice');
+    // MCP-verified 2026-12-09: the org-wide list does not return every job's invoices (job 4304 showed
+    // 16 invoices on its Invoice tab but 0 in table_name=invoice). For one job, use the same query the
+    // job's Invoice tab uses; its rows carry no job_id, so the job id is filled in from the parameter.
+    const url = jobId == null
+      ? '/api/bird-table?table_name=invoice'
+      : `/api/bird-table?table_name=invoice&jobId=${jobId}&job_id=${jobId}`;
+    const res = await fetch(url);
     const body = await res.json();
     return (body.rows || [])
-      .filter((r) => jobId == null || r.job_id === jobId)
-      .map((r) => ({ id: r.id, status: r.status, jobId: r.job_id }));
+      .filter((r) => jobId == null || r.job_id == null || r.job_id === jobId)
+      .map((r) => ({ id: r.id, status: r.status, jobId: r.job_id ?? jobId }));
   }, jobId ?? null);
 }
 
@@ -1673,10 +1757,11 @@ async function fetchInvoiceList(page, jobId) {
  * Also used for change orders (TC273): pass approvalType 'Change Order' and tableName 'change_order'.
  * @param {import('@playwright/test').Page} page
  * @param {number} invoiceId record id (shown in the Approvals "ID" column)
- * @param {{approvalType?: string, tableName?: string}} [opts]
+ * @param {{approvalType?: string, tableName?: string, jobId?: number}} [opts] jobId: poll status with the
+ *   job-scoped query (TC269) — a plain row_id lookup returns nothing for some jobs' invoices (job 4304).
  * @returns {Promise<{ok: boolean, reason: string}>}
  */
-async function rejectInvoiceApproval(page, invoiceId, { approvalType = 'Invoice', tableName = 'invoice' } = {}) {
+async function rejectInvoiceApproval(page, invoiceId, { approvalType = 'Invoice', tableName = 'invoice', jobId } = {}) {
   // Close any dialog left over from the previous invoice so it can't block the search.
   if (await page.locator('[role="dialog"]').count()) {
     await page.keyboard.press('Escape');
@@ -1742,10 +1827,11 @@ async function rejectInvoiceApproval(page, invoiceId, { approvalType = 'Invoice'
   let status = 'Pending Approval';
   for (let i = 0; i < 15 && status === 'Pending Approval'; i++) {
     await page.waitForTimeout(1000);
-    status = await page.evaluate(async ({ id, table }) => {
-      const res = await fetch(`/api/bird-table?table_name=${table}&row_id=${id}`);
+    status = await page.evaluate(async ({ id, table, job }) => {
+      const jobParams = job == null ? '' : `&jobId=${job}&job_id=${job}`;
+      const res = await fetch(`/api/bird-table?table_name=${table}${jobParams}&row_id=${id}`);
       return ((await res.json()).rows || [])[0]?.status || 'GONE';
-    }, { id: invoiceId, table: tableName }).catch(() => 'Pending Approval');
+    }, { id: invoiceId, table: tableName, job: jobId ?? null }).catch(() => 'Pending Approval');
   }
   await page.keyboard.press('Escape').catch(() => { });
   await dialog.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => { });
@@ -1755,9 +1841,10 @@ async function rejectInvoiceApproval(page, invoiceId, { approvalType = 'Invoice'
 }
 
 /**
- * Deletes one invoice from the global Invoices list by searching its id and confirming
+ * Deletes one invoice from an Invoices grid by searching its id and confirming
  * the "Delete Invoice" dialog. Returns the DELETE /api/bird-table/rows status/body.
- * Expects the page to already be on /invoices.
+ * Expects the page to already be on /invoices, or on a job's Invoice tab (same grid, search,
+ * "Delete Invoice" button and dialog — MCP-verified 2026-12-09 on job 4304).
  * @param {import('@playwright/test').Page} page
  * @param {number} invoiceId
  * @returns {Promise<{status: number, body: string}>}
@@ -1774,15 +1861,42 @@ async function deleteInvoiceById(page, invoiceId) {
   const rgrow = await link.locator("xpath=ancestor::div[@role='row']").first().getAttribute('data-rgrow');
 
   const deleteBtn = grid.locator(`[role="row"][data-rgrow="${rgrow}"]`).getByRole('button', { name: 'Delete Invoice' }).first();
-  await deleteBtn.click({ timeout: 10000 });
   const dialog = page.locator('[role="dialog"]').filter({ hasText: 'Delete Invoice' }).first();
-  await dialog.waitFor({ state: 'visible', timeout: 10000 });
+  const confirmDelete = dialog.getByRole('button', { name: 'Delete', exact: true });
+  // Same "Complete the following before deleting" warning modal jobs/properties can show; it comes for
+  // some records and not others. MCP-verified 2026-12-09 on job 4304 (Invoice #42553): the trash opens
+  // the "Delete Invoice" dialog and Delete fires DELETE -> 200, no warning modal — handled if it appears.
+  const proceedBtn = page.getByRole('dialog').filter({ hasText: 'Complete the following before deleting' })
+    .getByRole('button', { name: 'Proceed Anyway' });
+  let resp = null;
   const responsePromise = page.waitForResponse(
     (r) => r.url().includes('/api/bird-table/rows') && r.request().method() === 'DELETE',
-    { timeout: 20000 }
-  );
-  await dialog.getByRole('button', { name: 'Delete', exact: true }).click();
-  const resp = await responsePromise;
+    { timeout: 30000 }
+  ).then((r) => { resp = r; return r; }).catch(() => null);
+  await deleteBtn.click({ timeout: 10000 });
+  let clickedDelete = false;
+  let clickedProceed = false;
+  const pollUntil = Date.now() + 20000;
+  while (!resp && Date.now() < pollUntil) {
+    if (!clickedProceed && await proceedBtn.isVisible().catch(() => false)) {
+      await proceedBtn.click({ timeout: 10000 });
+      clickedProceed = true;
+    } else if (!clickedDelete && await confirmDelete.isVisible().catch(() => false)) {
+      await confirmDelete.click({ timeout: 10000 });
+      clickedDelete = true;
+    } else {
+      await page.waitForTimeout(250);
+    }
+  }
+  if (!clickedDelete && !clickedProceed && !resp) {
+    await page.keyboard.press('Escape').catch(() => { });
+    return { status: 0, body: 'no "Delete Invoice" dialog / "Proceed Anyway" appeared' };
+  }
+  resp = resp || await responsePromise;
+  if (!resp) {
+    await page.keyboard.press('Escape').catch(() => { });
+    return { status: 0, body: 'no DELETE /api/bird-table/rows response within 30s' };
+  }
   // Status code alone decides success; the body can be slow to arrive, so it is only read
   // (and capped at 2s) on failure, to log the reason.
   const body = resp.status() === 200
@@ -1820,13 +1934,20 @@ async function reopenLockedJob(page, baseUrl, jobId) {
  * (Rejected/Draft/Approved — e.g. rejected by an earlier run) are deleted first; otherwise
  * the next 50 pending invoices are rejected on behalf (Approvals page) and those same 50
  * are deleted straight away (Invoices page) before moving on, so rejected-but-undeleted
- * invoices never pile up.
+ * invoices never pile up. Invoices are deleted newest first (descending id); one refused with
+ * "Please delete the invoice '...' first" is retried on the next pass instead of failing.
  * @param {import('@playwright/test').Page} page
  * @param {string} baseUrl
  * @param {number} maxRuntimeMs
  * @param {number} [jobId] limit to one job's invoices (TC269)
+ * @param {string} [jobInvoicesUrl] that job's Invoice tab URL (TC269). Deletes happen there because
+ *   the global /invoices grid does not list every job's invoices (MCP-verified 2026-12-09: job 4304's
+ *   Invoice #42553 was on its job tab but not found by searching /invoices).
  */
-async function rejectAndDeleteAllInvoices(page, baseUrl, maxRuntimeMs, jobId) {
+async function rejectAndDeleteAllInvoices(page, baseUrl, maxRuntimeMs, jobId, jobInvoicesUrl) {
+  const invoicesUrl = jobId == null
+    ? `${baseUrl}/invoices`
+    : (jobInvoicesUrl || `${baseUrl}/jobs/${jobId}?tab=invoices`);
   const startTime = Date.now();
   const outOfTime = () => Date.now() - startTime >= maxRuntimeMs;
   const failed = new Set();
@@ -1834,9 +1955,28 @@ async function rejectAndDeleteAllInvoices(page, baseUrl, maxRuntimeMs, jobId) {
   let deletedCount = 0;
   let rejectedCount = 0;
   const BATCH = 50;
+  // Ordering refusals: 400 "Please delete the invoice 'Invoice #N' first" means a newer invoice in the
+  // same chain (e.g. retainage) still exists. Verified 2026-12-09 on job 4304: #42504 was refused until
+  // #42503 was gone, then returned 200. Such invoices are retried on the next pass, not failed.
+  const isOrderBlocked = (r) => r.status === 400 && /Please delete the invoice .+ first/i.test(r.body || '');
+  const deferred = new Map(); // invoice id -> refusal message from the last pass
+  let deletedAtPassStart = -1;
 
   while (!outOfTime()) {
-    const invoices = (await fetchInvoiceList(page, jobId)).filter((inv) => !failed.has(inv.id));
+    // A whole pass that deleted nothing cannot unblock the deferred ones — give up on them.
+    if (deferred.size > 0 && deletedCount === deletedAtPassStart) {
+      for (const [id, why] of deferred) {
+        failed.add(id);
+        console.log(`[cleanup-invoices-delete] FAILED to delete Invoice #${id}: still ${why.slice(0, 200)} after a pass with no deletions — skipping it.`);
+      }
+    }
+    deferred.clear();
+    deletedAtPassStart = deletedCount;
+
+    // Newest first (descending id): the backend refuses an older invoice while a newer one remains.
+    const invoices = (await fetchInvoiceList(page, jobId))
+      .filter((inv) => !failed.has(inv.id))
+      .sort((a, b) => b.id - a.id);
     if (invoices.length === 0) {
       console.log('[cleanup-invoices-delete] No invoices left to delete.');
       break;
@@ -1852,7 +1992,7 @@ async function rejectAndDeleteAllInvoices(page, baseUrl, maxRuntimeMs, jobId) {
       await page.locator('input[placeholder="Search..."]').first().waitFor({ state: 'visible', timeout: 60000 });
       for (const inv of pending) {
         if (outOfTime()) break;
-        const { ok, reason } = await rejectInvoiceApproval(page, inv.id)
+        const { ok, reason } = await rejectInvoiceApproval(page, inv.id, { jobId })
           .catch((e) => ({ ok: false, reason: e.message.split('\n')[0] }));
         if (ok) {
           rejectedCount += 1;
@@ -1864,7 +2004,7 @@ async function rejectAndDeleteAllInvoices(page, baseUrl, maxRuntimeMs, jobId) {
       }
     }
 
-    await page.goto(`${baseUrl}/invoices`, { waitUntil: 'domcontentloaded' });
+    await page.goto(invoicesUrl, { waitUntil: 'domcontentloaded' });
     await page.locator('input[placeholder="Search..."]').first().waitFor({ state: 'visible', timeout: 60000 });
     for (const inv of batch) {
       if (outOfTime() || failed.has(inv.id)) continue;
@@ -1873,8 +2013,9 @@ async function rejectAndDeleteAllInvoices(page, baseUrl, maxRuntimeMs, jobId) {
       // Known 400s (MCP-verified 2026-11-10): "job is locked" is then handled below by reopening the
       // job; "not in the correct format or range" also fails from the app's own Delete button (22
       // invoices with attachments on job 3906, empty Draft #34940 on job 3828) — a backend bug.
+      // Ordering refusals are not retried here — they need another invoice deleted first (next pass).
       const MAX_RETRIES = 2;
-      for (let retry = 0; result.status === 400 && retry < MAX_RETRIES; retry++) {
+      for (let retry = 0; result.status === 400 && !isOrderBlocked(result) && retry < MAX_RETRIES; retry++) {
         console.log(`[cleanup-invoices-delete] Invoice #${inv.id} got HTTP 400 — retry ${retry + 1}/${MAX_RETRIES} in 5s.`);
         await page.waitForTimeout(5000);
         result = await deleteInvoiceById(page, inv.id).catch((e) => ({ status: -1, body: e.message.split('\n')[0] }));
@@ -1884,7 +2025,7 @@ async function rejectAndDeleteAllInvoices(page, baseUrl, maxRuntimeMs, jobId) {
         reopenedJobs.add(inv.jobId);
         const reopened = await reopenLockedJob(page, baseUrl, inv.jobId).catch(() => false);
         console.log(`[cleanup-invoices-delete] Job ${inv.jobId} was locked — Reopen Job ${reopened ? 'succeeded (HTTP 200)' : 'FAILED'}.`);
-        await page.goto(`${baseUrl}/invoices`, { waitUntil: 'domcontentloaded' });
+        await page.goto(invoicesUrl, { waitUntil: 'domcontentloaded' });
         await page.locator('input[placeholder="Search..."]').first().waitFor({ state: 'visible', timeout: 60000 });
         if (reopened) {
           result = await deleteInvoiceById(page, inv.id).catch((e) => ({ status: -1, body: e.message.split('\n')[0] }));
@@ -1896,6 +2037,10 @@ async function rejectAndDeleteAllInvoices(page, baseUrl, maxRuntimeMs, jobId) {
       if (result.status === 200) {
         deletedCount += 1;
         console.log(`[cleanup-invoices-delete] Deleted Invoice #${inv.id} (HTTP 200) — total deleted: ${deletedCount}`);
+      } else if (isOrderBlocked(result)) {
+        const why = (result.body.match(/Please delete the invoice .+? first/i) || [result.body])[0];
+        deferred.set(inv.id, why);
+        console.log(`[cleanup-invoices-delete] Invoice #${inv.id} must wait ("${why}") — will retry on the next pass.`);
       } else {
         failed.add(inv.id);
         console.log(`[cleanup-invoices-delete] FAILED to delete Invoice #${inv.id}: HTTP ${result.status} ${result.body.slice(0, 250)} — skipping it.`);
@@ -1904,6 +2049,8 @@ async function rejectAndDeleteAllInvoices(page, baseUrl, maxRuntimeMs, jobId) {
   }
 
   if (outOfTime()) console.log('[cleanup-invoices-delete] Time budget reached, stopping.');
+  // Anything still waiting on an ordering refusal when time ran out was not deleted — report it.
+  for (const id of deferred.keys()) failed.add(id);
   return { deletedCount, rejectedCount, failedCount: failed.size, skippedInvoices: [...failed].map((id) => `Invoice #${id}`) };
 }
 
@@ -2369,7 +2516,7 @@ test.describe('Invoices cleanup', () => {
             : RUNTIME_BUDGET_MS - 5 * 60 * 1000;
           const baseUrl = new URL(page.url()).origin;
           console.log(`[cleanup-job-invoices-delete] Job ${jobId}: ${(await fetchInvoiceList(page, jobId)).length} invoice(s) found.`);
-          const { deletedCount, rejectedCount, failedCount, skippedInvoices } = await rejectAndDeleteAllInvoices(page, baseUrl, workBudgetMs, jobId);
+          const { deletedCount, rejectedCount, failedCount, skippedInvoices } = await rejectAndDeleteAllInvoices(page, baseUrl, workBudgetMs, jobId, targetUrl);
 
           console.log(`[cleanup-job-invoices-delete] Summary — rejected on behalf: ${rejectedCount}, deleted (API-confirmed): ${deletedCount}, blocked/failed: ${failedCount}`);
           if (skippedInvoices.length > 0) {
